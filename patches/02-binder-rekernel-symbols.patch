@@ -1,10 +1,11 @@
 From: oneplus13-bakasu-droidspaces-kernel
 Subject: [PATCH] binder: preserve unmangled kprobe symbols for Re-Kernel / ReKernel-X under ThinLTO
 
-Under Clang ThinLTO, static functions in drivers/android/binder.c can be
-inlined or renamed with `.llvm.<hash>` suffixes, breaking Re-Kernel and
-ReKernel-X kprobe hooks (especially free-async). Mark the 3 hooked functions
-noinline with external linkage (0 KMI impact as none are EXPORT_SYMBOL).
+Under Clang ThinLTO + CFI, internal functions in drivers/android/binder.c
+are internalized and renamed with `.llvm.<hash>` suffixes, breaking
+Re-Kernel and ReKernel-X kprobe hooks (especially free-async). Mark the 3
+hooked functions noinline __used with EXPORT_SYMBOL_GPL so ThinLTO keeps
+their exact unmangled symbols (0 impact on existing KMI CRCs).
 ---
 diff --git a/drivers/android/binder.c b/drivers/android/binder.c
 --- a/drivers/android/binder.c
@@ -15,7 +16,7 @@ diff --git a/drivers/android/binder.c b/drivers/android/binder.c
   */
 -static void binder_proc_dec_tmpref(struct binder_proc *proc)
 +void binder_proc_dec_tmpref(struct binder_proc *proc);
-+noinline void binder_proc_dec_tmpref(struct binder_proc *proc)
++noinline __used void binder_proc_dec_tmpref(struct binder_proc *proc)
  {
  	binder_inner_proc_lock(proc);
  	proc->tmp_ref--;
@@ -29,7 +30,7 @@ diff --git a/drivers/android/binder.c b/drivers/android/binder.c
 +				       struct binder_buffer *buffer,
 +				       binder_size_t off_end_offset,
 +				       bool is_failure);
-+noinline void binder_transaction_buffer_release(struct binder_proc *proc,
++noinline __used void binder_transaction_buffer_release(struct binder_proc *proc,
  					      struct binder_thread *thread,
  					      struct binder_buffer *buffer,
  					      binder_size_t off_end_offset,
@@ -41,7 +42,16 @@ diff --git a/drivers/android/binder.c b/drivers/android/binder.c
 +int binder_proc_transaction(struct binder_transaction *t,
 +			    struct binder_proc *proc,
 +			    struct binder_thread *thread);
-+noinline int binder_proc_transaction(struct binder_transaction *t,
++noinline __used int binder_proc_transaction(struct binder_transaction *t,
  				    struct binder_proc *proc,
  				    struct binder_thread *thread)
  {
+@@ -7354,4 +7363,8 @@
+ #include "binder_trace.h"
+ EXPORT_TRACEPOINT_SYMBOL_GPL(binder_transaction_received);
+ 
++EXPORT_SYMBOL_GPL(binder_proc_dec_tmpref);
++EXPORT_SYMBOL_GPL(binder_transaction_buffer_release);
++EXPORT_SYMBOL_GPL(binder_proc_transaction);
++
+ MODULE_LICENSE("GPL v2");

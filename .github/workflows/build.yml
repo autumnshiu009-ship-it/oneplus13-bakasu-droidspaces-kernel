@@ -177,7 +177,7 @@ jobs:
           # 校验关键改动到位
           grep -q 'ANDROID_KABI_USE(6, struct sysv_sem sysvsem)' include/linux/sched.h
           grep -q 'ghost_task_ready' kernel/pid.c
-          grep -q 'noinline int binder_proc_transaction' drivers/android/binder.c
+          grep -q 'noinline __used int binder_proc_transaction' drivers/android/binder.c
           grep -q 'filechk_config_data' kernel/Makefile
           echo "全部功能补丁应用与校验通过（0 reject）"
 
