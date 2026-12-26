@@ -1,0 +1,492 @@
+name: 编译 OnePlus 13 内核 (BakaSU + DroidSpaces + 风驰)
+run-name: Build OP13 Kernel (${{ inputs.KERNEL_RELEASE || '6.6.118-android15-8-o-4k' }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      SOURCE_BRANCH:
+        description: "OnePlusOSS 官方源码分支（默认 oneplus/sm8750_b_16.0.0_oneplus_13，对应 6.6.118）"
+        required: false
+        default: "oneplus/sm8750_b_16.0.0_oneplus_13"
+      KERNEL_RELEASE:
+        description: "内核版本串（留空默认 6.6.118-android15-8-o-4k，兼容原厂模块与 OPAirDrop）"
+        required: false
+        default: ""
+      BAKASU_REF:
+        description: "BakaSU 提交号或分支（留空使用已验证锁定版本）"
+        required: false
+        default: ""
+      RELEASE_TAG:
+        description: "可选：填写发版 Tag（如 v1.0.0）自动创建 GitHub Release；留空仅上传 Artifacts"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: build-op13-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MANIFEST_URL: https://github.com/OnePlusOSS/kernel_manifest
+  MANIFEST_BRANCH: oneplus/sm8750
+  MANIFEST_FILE: oneplus_13_b.xml
+  SOURCE_BRANCH: ${{ inputs.SOURCE_BRANCH || 'oneplus/sm8750_b_16.0.0_oneplus_13' }}
+  KERNEL_RELEASE: ${{ inputs.KERNEL_RELEASE }}
+  # 已验证锁定上游版本
+  BAKASU_REPO: https://github.com/Baka-SU/BakaSU
+  BAKASU_REF: ${{ inputs.BAKASU_REF || '5a0e8dd6cbfe62690d8060a3c3e98d35fe686eac' }}
+  SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu
+  SUSFS_BRANCH: gki-android15-6.6
+  SUSFS_REF: 5391c3b97e52e2b3554893cec6ee57f9f921dd61
+  BBG_REPO: https://github.com/vc-teahouse/Baseband-guard
+  BBG_REF: 48d9fdea643bcb41d204541400e9d8656b97a54f
+  NOMOUNT_REPO: https://github.com/maxsteeel/nomount
+  NOMOUNT_REF: 950d2ca6193d26fcd460e39397c31758e04d06ae
+  REKERNEL_REPO: https://github.com/Sakion-Team/Re-Kernel
+  REKERNEL_REF: ac08296174d7fb2801c0eee1084f067a34f8a0fe
+  REKERNELX_REPO: https://github.com/myflavor/ReKernel-X
+  REKERNELX_REF: 8c217319d7d73c40667650a43a485e9f185e3a92
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: 检出本仓库
+        uses: actions/checkout@v4
+
+      - name: 腾出磁盘空间
+        run: |
+          nohup sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL >/dev/null 2>&1 &
+          df -h /
+
+      - name: 安装编译依赖与 repo 工具
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq git curl python3 bc bison flex libssl-dev libelf-dev cpio zip dwarves ccache patch
+          mkdir -p ~/bin
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o ~/bin/repo
+          chmod +x ~/bin/repo
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: 同步 OnePlusOSS 官方源码与 Android Clang r510928 工具链
+        run: |
+          mkdir -p ws && cd ws
+          git config --global user.name "ci"
+          git config --global user.email "ci@localhost"
+          repo init -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" -m "$MANIFEST_FILE" --depth=1 --no-clone-bundle --no-tags
+          sed -i "s#revision=\"oneplus/sm8750_[^\"]*\"#revision=\"$SOURCE_BRANCH\"#g" ".repo/manifests/$MANIFEST_FILE"
+          repo sync -c -j"$(nproc)" --no-clone-bundle --no-tags --force-sync \
+            kernel_platform/common \
+            kernel_platform/prebuilts/clang/host/linux-x86 \
+            kernel_platform/prebuilts/kernel-build-tools
+          cd kernel_platform/common
+          echo "源码提交: $(git rev-parse HEAD)"
+          echo "内核版本: $(make -s kernelversion)"
+          echo "SRC_HASH=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
+
+      - name: 集成 BakaSU 与 SUSFS v2.4.0
+        working-directory: ws/kernel_platform
+        run: |
+          # 1. BakaSU（完整克隆以计算提交版本号）
+          git clone "$BAKASU_REPO" KernelSU
+          git -C KernelSU checkout -q "$BAKASU_REF"
+          echo "BakaSU: $(git -C KernelSU describe --tags --always) ($(git -C KernelSU rev-list --count HEAD) commits)"
+          cd common
+          ln -sf ../../KernelSU/kernel drivers/kernelsu
+          grep -q kernelsu drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+          # 2. SUSFS 内核侧补丁
+          git clone -q -b "$SUSFS_BRANCH" "$SUSFS_REPO" ../susfs4ksu
+          git -C ../susfs4ksu checkout -q "$SUSFS_REF"
+          cp ../susfs4ksu/kernel_patches/fs/* fs/
+          cp ../susfs4ksu/kernel_patches/include/linux/* include/linux/
+          # 补齐 SUSFS v2.4.0 静默日志分支缺少的空桩宏
+          if [ -f fs/susfs.c ] && ! awk '/^#else/,/^#endif/{if(/SUSFS_LOGI_RL/)f=1} END{exit !f}' fs/susfs.c; then
+            sed -i '/^#define SUSFS_LOGE(fmt, \.\.\.)[[:space:]]*$/a #define SUSFS_LOGI_RL(fmt, ...)\n#define SUSFS_LOGE_RL(fmt, ...)' fs/susfs.c
+          fi
+          patch -p1 -F3 --batch --no-backup-if-mismatch < "../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch" | tee /tmp/susfs.log
+          if grep -q 'FAILED' /tmp/susfs.log || [ -n "$(find . -name '*.rej')" ]; then
+            echo "::error::SUSFS 补丁存在冲突"
+            find . -name '*.rej' -exec sh -c 'echo "== $1"; cat "$1"' _ {} \;
+            exit 1
+          fi
+          echo "SUSFS: $(grep -o 'SUSFS_VERSION "[^"]*"' include/linux/susfs.h)"
+
+      - name: 集成 Baseband-Guard 与 NoMount v2.4.0
+        working-directory: ws/kernel_platform/common
+        run: |
+          # Baseband-Guard 防砖分区保护 LSM
+          rm -rf Baseband-guard
+          git clone -q "$BBG_REPO" Baseband-guard
+          git -C Baseband-guard checkout -q "$BBG_REF"
+          cp Baseband-guard/setup.sh /tmp/bbg-setup.sh
+          sh /tmp/bbg-setup.sh "$BBG_REF" || true
+          [ -e security/baseband-guard/Kconfig ] && grep -q 'baseband-guard' security/Makefile && grep -q 'security/baseband-guard/Kconfig' security/Kconfig \
+            || { echo "::error::Baseband-Guard 集成失败"; exit 1; }
+          echo "Baseband-Guard: $(git -C Baseband-guard rev-parse --short HEAD)"
+
+          # NoMount 内核层 VFS 路径重定向（兼容 spk-eq-v4.1 等 NoMount 模块）
+          rm -rf ../nomount fs/nomount
+          git clone -q "$NOMOUNT_REPO" ../nomount
+          git -C ../nomount checkout -q "$NOMOUNT_REF"
+          cp -r ../nomount/kernel/src fs/nomount
+          grep -q 'CONFIG_NOMOUNT' fs/Makefile || printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> fs/Makefile
+          if ! grep -q 'fs/nomount/Kconfig' fs/Kconfig; then
+            awk '/^endmenu/{l=NR} {a[NR]=$0} END{for(i=1;i<=NR;i++){if(i==l)print "source \"fs/nomount/Kconfig\"";print a[i]}}' fs/Kconfig > fs/Kconfig.tmp && mv fs/Kconfig.tmp fs/Kconfig
+          fi
+          grep -q 'fs/nomount/Kconfig' fs/Kconfig || { echo "::error::NoMount Kconfig 未接入"; exit 1; }
+          echo "NoMount: $(git -C ../nomount describe --tags --always) ($NOMOUNT_REF)"
+
+      - name: 应用官方风驰 (HMBIRD)、DroidSpaces kABI、Midas 防崩、NTSync 与 ReKernel 补丁
+        working-directory: ws/kernel_platform/common
+        run: |
+          set -euo pipefail
+          apply_patch() {
+            local p="$1"
+            echo ">>> 应用补丁: $(basename "$p")"
+            if ! patch -p1 -F3 --batch --no-backup-if-mismatch < "$p" | tee /tmp/patch.log; then
+              echo "::error::补丁 $(basename "$p") 应用失败"
+              find . -name '*.rej' -exec sh -c 'echo "== $1"; cat "$1"' _ {} \;
+              exit 1
+            fi
+            if grep -q 'FAILED' /tmp/patch.log || [ -n "$(find . -name '*.rej')" ]; then
+              echo "::error::补丁 $(basename "$p") 产生 reject"
+              find . -name '*.rej' -exec sh -c 'echo "== $1"; cat "$1"' _ {} \;
+              exit 1
+            fi
+          }
+
+          # 严格按依赖顺序应用
+          apply_patch "$GITHUB_WORKSPACE/patches/fengchi_oneplus_13_b.patch"
+          apply_patch "$GITHUB_WORKSPACE/patches/04-fengchi-sm8750-cores.patch"
+          apply_patch "$GITHUB_WORKSPACE/patches/unicode_6.1+.patch"
+          apply_patch "$GITHUB_WORKSPACE/patches/ntsync_base.patch"
+          apply_patch "$GITHUB_WORKSPACE/patches/ntsync_compat_android15-6.6.patch"
+          apply_patch "$GITHUB_WORKSPACE/patches/ghost-task-for-midas.patch"
+          apply_patch "$GITHUB_WORKSPACE/patches/01-droidspaces-sysvipc-kabi.patch"
+          apply_patch "$GITHUB_WORKSPACE/patches/02-binder-rekernel-symbols.patch"
+          apply_patch "$GITHUB_WORKSPACE/patches/03-sanitize-config-gz.patch"
+
+          # 校验关键改动到位
+          grep -q 'ANDROID_KABI_USE(6, struct sysv_sem sysvsem)' include/linux/sched.h
+          grep -q 'ghost_task_ready' kernel/pid.c
+          grep -q 'noinline int binder_proc_transaction' drivers/android/binder.c
+          grep -q 'filechk_config_data' kernel/Makefile
+          echo "全部功能补丁应用与校验通过（0 reject）"
+
+      - name: 钉死内核版本串（兼容原厂模块与 OPAirDrop）
+        working-directory: ws/kernel_platform/common
+        run: |
+          if [ -n "$KERNEL_RELEASE" ]; then
+            RELEASE="$KERNEL_RELEASE"
+          else
+            RELEASE="$(make -s kernelversion)-android15-8-o-4k"
+          fi
+          printf '#!/bin/sh\necho "%s"\n' "$RELEASE" > scripts/setlocalversion
+          chmod +x scripts/setlocalversion
+          echo "RELEASE=$RELEASE" >> "$GITHUB_ENV"
+          echo "目标内核版本串: $RELEASE"
+
+      - name: 恢复编译缓存（ccache + ThinLTO）
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.ccache
+            ws/kernel_platform/common/out/.thinlto-cache
+          key: kbuild-op13-${{ env.SOURCE_BRANCH }}-${{ github.run_id }}
+          restore-keys: |
+            kbuild-op13-${{ env.SOURCE_BRANCH }}-
+
+      - name: 配置并编译内核 Image
+        id: build
+        working-directory: ws/kernel_platform/common
+        run: |
+          KP="$GITHUB_WORKSPACE/ws/kernel_platform"
+          CLANG_VERSION=$(sed -n 's/^CLANG_VERSION=//p' build.config.constants)
+          export PATH="$KP/prebuilts/clang/host/linux-x86/clang-$CLANG_VERSION/bin:$PATH"
+          PAHOLE="$KP/prebuilts/kernel-build-tools/linux-x86/bin/pahole"
+          [ -x "$PAHOLE" ] || PAHOLE=$(command -v pahole)
+          clang --version | head -1
+
+          # ThinLTO 缓存与 Clang MLGO 探测
+          LLD_WRAP_DIR="$RUNNER_TEMP/lld-bin"
+          THINLTO_CACHE_DIR="$PWD/out/.thinlto-cache"
+          mkdir -p "$LLD_WRAP_DIR" "$THINLTO_CACHE_DIR"
+          MLGO_FLAG=""
+          REAL_LLD="$(command -v ld.lld)"
+          printf 'int mlgo_probe(int a, int b) { return a + b; }\n' > "$RUNNER_TEMP/mlgo_probe.c"
+          if clang --target=aarch64-linux-gnu -O2 -flto=thin -fuse-ld=lld -nostdlib -shared \
+               "$RUNNER_TEMP/mlgo_probe.c" -o /dev/null \
+               -Wl,-mllvm=-regalloc-enable-advisor=release 2>/dev/null; then
+            MLGO_FLAG="$MLGO_FLAG -mllvm=-regalloc-enable-advisor=release"
+          fi
+          if clang --target=aarch64-linux-gnu -O2 -flto=thin -fuse-ld=lld -nostdlib -shared \
+               "$RUNNER_TEMP/mlgo_probe.c" -o /dev/null \
+               -Wl,-mllvm=-enable-ml-inliner=release 2>/dev/null; then
+            MLGO_FLAG="$MLGO_FLAG -mllvm=-enable-ml-inliner=release"
+          fi
+          cat > "$LLD_WRAP_DIR/ld.lld" <<EOF
+          #!/bin/sh
+          case " \$* " in
+            *" --version "*|*" -v "*|*" -V "*) exec "$REAL_LLD" "\$@" ;;
+            *) exec "$REAL_LLD" --thinlto-cache-dir="$THINLTO_CACHE_DIR" \
+                 --thinlto-cache-policy=cache_size_bytes=2g:prune_after=168h $MLGO_FLAG "\$@" ;;
+          esac
+          EOF
+          chmod +x "$LLD_WRAP_DIR/ld.lld"
+          export PATH="$LLD_WRAP_DIR:$PATH"
+          rm -f "$RUNNER_TEMP/mlgo_probe.c"
+
+          export CCACHE_DIR="$HOME/.ccache" CCACHE_MAXSIZE=4G CCACHE_COMPRESS=1 \
+            CCACHE_COMPILERCHECK="string:$CLANG_VERSION" CCACHE_BASEDIR="$GITHUB_WORKSPACE" \
+            CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime,file_stat_matches
+          ccache -z >/dev/null
+
+          MAKE_ARGS=(O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC="ccache clang" HOSTCC="ccache clang" PAHOLE="$PAHOLE" KBUILD_BUILD_USER=kleaf KBUILD_BUILD_HOST=build-host KCFLAGS="-Wno-error")
+          make "${MAKE_ARGS[@]}" gki_defconfig
+
+          # 合并全部配置片段
+          FRAGS=(
+            "$GITHUB_WORKSPACE/configs/hardening.config"
+            "$GITHUB_WORKSPACE/configs/hmbird.config"
+            "$GITHUB_WORKSPACE/configs/droidspaces-gki.config"
+            "$GITHUB_WORKSPACE/configs/ksu.config"
+          )
+          scripts/kconfig/merge_config.sh -m -O out out/.config "${FRAGS[@]}"
+
+          # ThinLTO + AutoFDO + 允许加载原厂未重签的 system_dlkm 模块
+          scripts/config --file out/.config -d LTO_CLANG_FULL -e LTO_CLANG_THIN
+          if [ -f "$PWD/android/gki/aarch64/afdo/kernel.afdo" ]; then
+            scripts/config --file out/.config -e AUTOFDO_CLANG
+            MAKE_ARGS+=(CLANG_AUTOFDO_PROFILE="$PWD/android/gki/aarch64/afdo/kernel.afdo")
+          fi
+          scripts/config --file out/.config -d MODULE_SIG_PROTECT
+          make "${MAKE_ARGS[@]}" olddefconfig
+
+          # 将 baseband_guard 附加进 CONFIG_LSM 链
+          if grep -q '^CONFIG_BBG=y$' out/.config; then
+            CUR_LSM=$(sed -n 's/^CONFIG_LSM="\(.*\)"$/\1/p' out/.config)
+            [ -n "$CUR_LSM" ] || CUR_LSM="landlock,lockdown,yama,loadpin,safesetid,integrity,selinux,smack,tomoyo,apparmor,bpf"
+            case ",$CUR_LSM," in *,baseband_guard,*) ;; *) CUR_LSM="$CUR_LSM,baseband_guard" ;; esac
+            scripts/config --file out/.config --set-str LSM "$CUR_LSM"
+            make "${MAKE_ARGS[@]}" olddefconfig
+          fi
+
+          # 配置断言硬门禁：确认每个配置片段中的每一项都已真正生效
+          for frag in "${FRAGS[@]}"; do
+            while IFS= read -r line; do
+              grep -qxF "$line" out/.config || {
+                echo "::error::配置未生效（被 olddefconfig 丢弃或覆盖）: $line（来自 $(basename "$frag")）"
+                exit 1
+              }
+            done < <(grep -E '^(CONFIG_[A-Z0-9_]+=|# CONFIG_[A-Z0-9_]+ is not set)' "$frag")
+          done
+          echo "全部配置断言通过！"
+
+          make "${MAKE_ARGS[@]}" -j"$(nproc)" Image
+          strings out/arch/arm64/boot/Image | grep -m1 "Linux version"
+          ccache -s
+
+      - name: 保存编译缓存
+        if: always() && steps.build.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.ccache
+            ws/kernel_platform/common/out/.thinlto-cache
+          key: kbuild-op13-${{ env.SOURCE_BRANCH }}-${{ github.run_id }}
+
+      - name: 校验 KMI 符号清单、风驰 HMBIRD 与 ReKernel binder 符号
+        run: |
+          KP="$GITHUB_WORKSPACE/ws/kernel_platform"
+          CLANG_VERSION=$(sed -n 's/^CLANG_VERSION=//p' "$KP/common/build.config.constants")
+          export PATH="$KP/prebuilts/clang/host/linux-x86/clang-$CLANG_VERSION/bin:$PATH"
+          bash "$GITHUB_WORKSPACE/scripts/check_kmi_symbols.sh" \
+            "$KP/common/out/vmlinux.symvers" \
+            "$KP/common/android" \
+            "$KP/common/out/vmlinux"
+
+      - name: 编译匹配当前内核的 Re-Kernel 与 ReKernel-X 模块
+        working-directory: ws/kernel_platform/common
+        run: |
+          KP="$GITHUB_WORKSPACE/ws/kernel_platform"
+          CLANG_VERSION=$(sed -n 's/^CLANG_VERSION=//p' build.config.constants)
+          export PATH="$KP/prebuilts/clang/host/linux-x86/clang-$CLANG_VERSION/bin:$PATH"
+          PAHOLE="$KP/prebuilts/kernel-build-tools/linux-x86/bin/pahole"
+          [ -x "$PAHOLE" ] || PAHOLE=$(command -v pahole)
+
+          MAKE_ARGS=(O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 PAHOLE="$PAHOLE" KCFLAGS="-Wno-error")
+          make "${MAKE_ARGS[@]}" -j"$(nproc)" modules_prepare
+          mkdir -p "$GITHUB_WORKSPACE/rekernel_out"
+
+          # 1. Re-Kernel v11.7（标准 rekernel 协议，Freezeit 等使用）
+          RK_SRC="$RUNNER_TEMP/rekernel_src"
+          RK_WORK="$RUNNER_TEMP/rekernel_work"
+          rm -rf "$RK_SRC" "$RK_WORK"
+          git init -q "$RK_SRC"
+          git -C "$RK_SRC" fetch -q --depth 1 "$REKERNEL_REPO" "$REKERNEL_REF"
+          git -C "$RK_SRC" checkout -q FETCH_HEAD
+          cp -a "$RK_SRC/LKM-Source" "$RK_WORK"
+          echo 'ccflags-y += -I$(srctree)/drivers/android' >> "$RK_WORK/Makefile"
+          make "${MAKE_ARGS[@]}" -j"$(nproc)" M="$RK_WORK" \
+            KBUILD_EXTRA_SYMBOLS="$PWD/out/vmlinux.symvers" \
+            REKERNEL_VERSION="11.7-${REKERNEL_REF:0:7}" modules
+          [ -f "$RK_WORK/rekernel.ko" ] || { echo "::error::rekernel.ko 编译失败"; exit 1; }
+          llvm-strip --strip-debug "$RK_WORK/rekernel.ko"
+          modinfo "$RK_WORK/rekernel.ko" 2>/dev/null | grep -E '^(vermagic|depends|version)' || true
+
+          RK_MOD="$RUNNER_TEMP/rekernel_mod"
+          rm -rf "$RK_MOD"; mkdir -p "$RK_MOD"
+          cp "$RK_WORK/rekernel.ko" "$RK_MOD/"
+          printf '%s\n' "$RELEASE" > "$RK_MOD/kernel.release"
+          cat > "$RK_MOD/module.prop" <<EOF
+          id=rekernel
+          name=Re-Kernel (OP13)
+          version=v11.7-${REKERNEL_REF:0:7}
+          versionCode=117
+          author=Sakion-Team
+          description=标准 Re:Kernel 墓碑模块（Freezeit 等使用，匹配 $RELEASE 内核）
+          EOF
+          cat > "$RK_MOD/customize.sh" <<'EOF'
+          #!/system/bin/sh
+          want=$(cat "$MODPATH/kernel.release" 2>/dev/null)
+          cur=$(uname -r)
+          ui_print "- Re-Kernel for $want"
+          [ "$cur" = "$want" ] || ui_print "! 警告：当前内核 $cur 与模块编译版本 $want 不一致"
+          [ -d /data/adb/modules/rekernel_x ] && ui_print "! 提示：检测到 rekernel_x，请勿与本模块同时启用"
+          set_perm "$MODPATH/rekernel.ko" 0 0 0644
+          EOF
+          cat > "$RK_MOD/post-fs-data.sh" <<'EOF'
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          if [ -f "$MODDIR/.boot" ]; then
+            touch "$MODDIR/disable"
+            rm -f "$MODDIR/.boot"
+            exit 0
+          fi
+          touch "$MODDIR/.boot"
+          grep -q '^rekernel ' /proc/modules || insmod "$MODDIR/rekernel.ko" 2>/dev/null
+          rm -f "$MODDIR/.boot"
+          EOF
+          chmod 0755 "$RK_MOD/customize.sh" "$RK_MOD/post-fs-data.sh"
+          (cd "$RK_MOD" && zip -r9 "$GITHUB_WORKSPACE/rekernel_out/ReKernel-OP13-${RELEASE}.zip" .)
+
+          # 2. ReKernel-X v1.6（rekernel_x2 + free-async，NoActive 专用）
+          RKX_SRC="$RUNNER_TEMP/rekernelx_src"
+          RKX_BASE="$RUNNER_TEMP/rkx_build"
+          RKX_WORK="$RKX_BASE/rekernel_x"
+          rm -rf "$RKX_SRC" "$RKX_BASE"
+          mkdir -p "$RKX_BASE"
+          ln -sfn "$PWD/drivers/android" "$RKX_BASE/android"
+          git init -q "$RKX_SRC"
+          git -C "$RKX_SRC" fetch -q --depth 1 "$REKERNELX_REPO" "$REKERNELX_REF"
+          git -C "$RKX_SRC" checkout -q FETCH_HEAD
+          cp -a "$RKX_SRC/LKM-Source" "$RKX_WORK"
+          make "${MAKE_ARGS[@]}" -j"$(nproc)" M="$RKX_WORK" \
+            KBUILD_EXTRA_SYMBOLS="$PWD/out/vmlinux.symvers" \
+            RKX_VERSION="1.6-${REKERNELX_REF:0:7}" modules
+          [ -f "$RKX_WORK/rekernel_x.ko" ] || { echo "::error::rekernel_x.ko 编译失败"; exit 1; }
+          llvm-strip --strip-debug "$RKX_WORK/rekernel_x.ko"
+          modinfo "$RKX_WORK/rekernel_x.ko" 2>/dev/null | grep -E '^(vermagic|depends|version)' || true
+
+          RKX_MOD="$RUNNER_TEMP/rekernelx_mod"
+          rm -rf "$RKX_MOD"; mkdir -p "$RKX_MOD"
+          cp "$RKX_WORK/rekernel_x.ko" "$RKX_MOD/"
+          printf '%s\n' "$RELEASE" > "$RKX_MOD/kernel.release"
+          cat > "$RKX_MOD/module.prop" <<EOF
+          id=rekernel_x
+          name=ReKernel-X (OP13)
+          version=v1.6-${REKERNELX_REF:0:7}
+          versionCode=160
+          author=myflavor
+          description=NoActive 专用 ReKernel-X 墓碑模块（rekernel_x2 + free-async，匹配 $RELEASE 内核）
+          EOF
+          cat > "$RKX_MOD/customize.sh" <<'EOF'
+          #!/system/bin/sh
+          want=$(cat "$MODPATH/kernel.release" 2>/dev/null)
+          cur=$(uname -r)
+          ui_print "- ReKernel-X for $want"
+          [ "$cur" = "$want" ] || ui_print "! 警告：当前内核 $cur 与模块编译版本 $want 不一致"
+          [ -d /data/adb/modules/rekernel ] && ui_print "! 提示：检测到标准 rekernel 模块，请勿与本模块同时启用"
+          set_perm "$MODPATH/rekernel_x.ko" 0 0 0644
+          EOF
+          cat > "$RKX_MOD/post-fs-data.sh" <<'EOF'
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          if [ -f "$MODDIR/.boot" ]; then
+            touch "$MODDIR/disable"
+            rm -f "$MODDIR/.boot"
+            exit 0
+          fi
+          touch "$MODDIR/.boot"
+          grep -q '^rekernel_x ' /proc/modules || insmod "$MODDIR/rekernel_x.ko" 2>/dev/null
+          rm -f "$MODDIR/.boot"
+          EOF
+          chmod 0755 "$RKX_MOD/customize.sh" "$RKX_MOD/post-fs-data.sh"
+          (cd "$RKX_MOD" && zip -r9 "$GITHUB_WORKSPACE/rekernel_out/ReKernelX-OP13-${RELEASE}.zip" .)
+          ls -lh "$GITHUB_WORKSPACE/rekernel_out/"
+
+      - name: 打包 AnyKernel3（纯 ARM64 工具链 + 机型白名单）
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
+          git clone --depth=1 -b arm64-tools https://github.com/osm0sis/AnyKernel3 ak3-arm64
+          for bin in busybox fec httools_static lptools_static magiskboot magiskpolicy snapshotupdater_static; do
+            cp "ak3-arm64/$bin" "ak3/tools/$bin"
+            chmod 0755 "ak3/tools/$bin"
+            file "ak3/tools/$bin" | grep -q 'ARM aarch64' || { echo "::error::ak3/tools/$bin 不是 ARM64"; exit 1; }
+          done
+          rm -rf ak3-arm64 ak3/.git ak3/.github ak3/modules ak3/patch ak3/ramdisk ak3/README.md
+          cp anykernel/anykernel.sh ak3/anykernel.sh
+          grep -qx 'do\.devicecheck=1' ak3/anykernel.sh || { echo "::error::缺少 do.devicecheck=1"; exit 1; }
+          cp ws/kernel_platform/common/out/arch/arm64/boot/Image ak3/Image
+
+          mkdir -p ak3/extras
+          cp rekernel_out/ReKernel-OP13-*.zip ak3/extras/rekernel.zip
+          cp rekernel_out/ReKernelX-OP13-*.zip ak3/extras/rekernel_x.zip
+
+          ZIP_NAME="OP13-BakaSU-DroidSpaces-Fengchi-${RELEASE}-$(date +%Y%m%d)"
+          mkdir -p dist
+          (cd ak3 && zip -r9 "$GITHUB_WORKSPACE/dist/${ZIP_NAME}.zip" . -x '.git*')
+          cp rekernel_out/*.zip dist/
+          (cd dist && sha256sum *.zip | sort -k2 > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+          echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
+
+      - name: 上传内核刷机包与 ReKernel 模块产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP_NAME }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: 发布 GitHub Release（推 tag 或填 RELEASE_TAG 时）
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.RELEASE_TAG != '')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.RELEASE_TAG }}
+        run: |
+          NOTES=$(cat <<EOF
+          ## OnePlus 13 (SM8750) 自定义内核 · ${TAG}
+
+          - **内核版本串**: \`${RELEASE}\`
+          - **源码基线**: \`${SOURCE_BRANCH}\` (\`${SRC_HASH}\`)
+          - **Root 与隐蔽**: BakaSU + SUSFS v2.4.0 + Baseband-Guard + NoMount v2.4.0 + config.gz 脱敏
+          - **调度还原**: 官方风驰内核（HMBIRD 完整调度栈 + SM8750 6+2 核心适配）
+          - **容器支持**: DroidSpaces（GKI 6.6 SYSVIPC kABI 6/7/8 + oplus_bsp_midas 防崩补丁 + NTSync）
+          - **墓碑模块**: 附带同版本 \`ReKernel\` 与 \`ReKernelX\`（二选一在管理器模块页安装）
+
+          > ⚠️ \`OP13-*.zip\` 为 AnyKernel3 内核包，请用 Recovery / Kernel Flasher 刷入，切勿在 KSU 模块页刷入。
+          EOF
+          )
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "OP13 Kernel $TAG" --notes "$NOTES"
+          fi

@@ -1,0 +1,35 @@
+From: cctv18 <85936817+cctv18@users.noreply.github.com>
+Subject: [PATCH] hmbird: adapt isolate CPU masks to Snapdragon 8 Elite (SM8750 6+2)
+
+Snapdragon 8 Elite (SM8750) uses a 6 Performance (CPU 0-5) + 2 Prime (CPU 6-7)
+topology rather than legacy 5+1+1+1 masks. Map CPU 0-5 to little, CPU 6 to
+partial, and CPU 7 to big inside init_isolate_cpus().
+---
+ kernel/sched/hmbird/hmbird.c | 14 +++++++-------
+ 1 file changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/kernel/sched/hmbird/hmbird.c b/kernel/sched/hmbird/hmbird.c
+--- a/kernel/sched/hmbird/hmbird.c
++++ b/kernel/sched/hmbird/hmbird.c
+@@ -633,14 +633,14 @@ static void init_isolate_cpus(void)
+ 	WARN_ON(!alloc_cpumask_var(&iso_masks.exclusive, GFP_KERNEL));
+ 	WARN_ON(!alloc_cpumask_var(&iso_masks.big, GFP_KERNEL));
+ 	WARN_ON(!alloc_cpumask_var(&iso_masks.little, GFP_KERNEL));
+-	cpumask_set_cpu(0, iso_masks.big);
+-	cpumask_set_cpu(1, iso_masks.big);
+-	cpumask_set_cpu(2, iso_masks.big);
+-	cpumask_set_cpu(3, iso_masks.big);
+-	cpumask_set_cpu(4, iso_masks.big);
+-	cpumask_set_cpu(5, iso_masks.ex_free);
++	cpumask_set_cpu(0, iso_masks.little);
++	cpumask_set_cpu(1, iso_masks.little);
++	cpumask_set_cpu(2, iso_masks.little);
++	cpumask_set_cpu(3, iso_masks.little);
++	cpumask_set_cpu(4, iso_masks.little);
++	cpumask_set_cpu(5, iso_masks.little);
+ 	cpumask_set_cpu(6, iso_masks.partial);
+-	cpumask_set_cpu(7, iso_masks.ex_free);
++	cpumask_set_cpu(7, iso_masks.big);
+ }
+ 
+ extern spinlock_t css_set_lock;

@@ -1,0 +1,47 @@
+From: oneplus13-bakasu-droidspaces-kernel
+Subject: [PATCH] binder: preserve unmangled kprobe symbols for Re-Kernel / ReKernel-X under ThinLTO
+
+Under Clang ThinLTO, static functions in drivers/android/binder.c can be
+inlined or renamed with `.llvm.<hash>` suffixes, breaking Re-Kernel and
+ReKernel-X kprobe hooks (especially free-async). Mark the 3 hooked functions
+noinline with external linkage (0 KMI impact as none are EXPORT_SYMBOL).
+---
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -1726,7 +1726,8 @@
+  * proc if appropriate (proc has been released, all threads have
+  * been released and not currenly in-use to process a transaction).
+  */
+-static void binder_proc_dec_tmpref(struct binder_proc *proc)
++void binder_proc_dec_tmpref(struct binder_proc *proc);
++noinline void binder_proc_dec_tmpref(struct binder_proc *proc)
+ {
+ 	binder_inner_proc_lock(proc);
+ 	proc->tmp_ref--;
+@@ -2201,7 +2202,12 @@
+ 	}
+ }
+ 
+-static void binder_transaction_buffer_release(struct binder_proc *proc,
++void binder_transaction_buffer_release(struct binder_proc *proc,
++				       struct binder_thread *thread,
++				       struct binder_buffer *buffer,
++				       binder_size_t off_end_offset,
++				       bool is_failure);
++noinline void binder_transaction_buffer_release(struct binder_proc *proc,
+ 					      struct binder_thread *thread,
+ 					      struct binder_buffer *buffer,
+ 					      binder_size_t off_end_offset,
+@@ -3017,7 +3023,10 @@
+  *		BR_TRANSACTION_PENDING_FROZEN if the target process is frozen
+  *		and the async transaction was successfully queued
+  */
+-static int binder_proc_transaction(struct binder_transaction *t,
++int binder_proc_transaction(struct binder_transaction *t,
++			    struct binder_proc *proc,
++			    struct binder_thread *thread);
++noinline int binder_proc_transaction(struct binder_transaction *t,
+ 				    struct binder_proc *proc,
+ 				    struct binder_thread *thread)
+ {
