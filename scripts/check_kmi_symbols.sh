@@ -70,15 +70,19 @@ if qcom_syms:
 print("KMI vmlinux 核心符号校验通过！")
 PY
 
+NM_TMP=$(mktemp)
+trap 'rm -f "$NM_TMP"' EXIT
+llvm-nm "$VMLINUX" > "$NM_TMP"
+
 echo "=== 校验 Re-Kernel / ReKernel-X binder kprobe 符号 ==="
 for sym in binder_proc_transaction binder_transaction_buffer_release binder_proc_dec_tmpref; do
-  llvm-nm "$VMLINUX" | grep -qE " [Tt] ${sym}$" \
-    || { echo "::error::vmlinux 中缺少未改名符号 ${sym}（ReKernel-X free-async 将失效）"; exit 1; }
+  grep -qE " [Tt] ${sym}$" "$NM_TMP" \
+    || { echo "::error::vmlinux 中缺少未改名符号 ${sym}（ReKernel-X free-async 将失效）"; grep -E "${sym}" "$NM_TMP" | head -n 10 || true; exit 1; }
 done
 echo "binder kprobe 符号校验通过"
 
 echo "=== 校验官方风驰（HMBIRD）符号 ==="
-HMBIRD_COUNT=$(llvm-nm "$VMLINUX" | grep -c " hmbird_" || true)
+HMBIRD_COUNT=$(grep -c " hmbird_" "$NM_TMP" || true)
 echo "vmlinux 中 hmbird_* 符号数: $HMBIRD_COUNT"
 if [ "$HMBIRD_COUNT" -lt 20 ]; then
   echo "::error::hmbird_* 符号数量异常（$HMBIRD_COUNT），官方风驰调度可能未编入"
