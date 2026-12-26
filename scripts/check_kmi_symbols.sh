@@ -2,9 +2,11 @@
 set -euo pipefail
 
 # 验证编译产物满足：
-# 1. 所有 android/abi_gki_aarch64* 清单中的导出符号均存在于 out/vmlinux.symvers
-# 2. vmlinux 中存在未被 ThinLTO 改名的 Re-Kernel / ReKernel-X binder kprobe 符号
-# 3. 确认 HMBIRD（风驰）初始化符号已编入 vmlinux
+# 1. 所有 android/abi_gki_aarch64* 纯符号清单中的导出符号均存在于 out/vmlinux.symvers
+#    （排除 .stg / .stg.allowed_breaks / _type_visibility 等非导出符号文件）
+# 2. module_layout 存在并打印其 CRC（OnePlus 13 6.6.118 原厂值为 0x4e276f37）
+# 3. vmlinux 中存在未被 ThinLTO 改名的 Re-Kernel / ReKernel-X binder kprobe 符号
+# 4. 确认 HMBIRD（风驰）符号已编入 vmlinux
 
 SYMVERS="${1:?usage: check_kmi_symbols.sh <vmlinux.symvers> <android_dir> <vmlinux>}"
 ANDROID_DIR="${2:?missing android dir}"
@@ -14,7 +16,7 @@ VMLINUX="${3:?missing vmlinux}"
 [ -f "$VMLINUX" ] || { echo "::error::缺少 $VMLINUX"; exit 1; }
 
 python3 - "$SYMVERS" "$ANDROID_DIR" <<'PY'
-import glob, os, sys
+import glob, os, re, sys
 
 symvers_path, android_dir = sys.argv[1], sys.argv[2]
 built_syms = {}
@@ -25,23 +27,29 @@ with open(symvers_path, "r", encoding="utf-8", errors="replace") as f:
             built_syms[parts[1]] = parts[0]
 
 print(f"已导出内核符号总数: {len(built_syms)}")
-print(f"module_layout CRC: {built_syms.get('module_layout', 'MISSING')}")
-if "module_layout" not in built_syms:
+ml_crc = built_syms.get("module_layout", "MISSING")
+print(f"module_layout CRC: {ml_crc}")
+if ml_crc == "MISSING":
     print("::error::vmlinux.symvers 中缺少 module_layout", file=sys.stderr)
     sys.exit(1)
 
+ident_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 required = set()
-symbol_lists = sorted(glob.glob(os.path.join(android_dir, "abi_gki_aarch64*")))
-for path in symbol_lists:
-    if path.endswith(".xml") or path.endswith(".stg") or not os.path.isfile(path):
+checked_files = []
+for path in sorted(glob.glob(os.path.join(android_dir, "abi_gki_aarch64*"))):
+    base = os.path.basename(path)
+    if "." in base or base == "abi_gki_aarch64_type_visibility" or not os.path.isfile(path):
         continue
+    checked_files.append(base)
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         for raw in f:
             s = raw.strip()
             if not s or s.startswith("#") or s.startswith("["):
                 continue
-            required.add(s)
+            if ident_re.match(s):
+                required.add(s)
 
+print(f"已核对符号清单文件 ({len(checked_files)} 个): {', '.join(checked_files[:8])}{' ...' if len(checked_files) > 8 else ''}")
 if not required:
     print("::warning::未找到 android/abi_gki_aarch64* 符号清单，跳过清单比对")
 else:
