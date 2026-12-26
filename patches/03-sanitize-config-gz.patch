@@ -3,18 +3,21 @@ Subject: [PATCH] configs: strip KSU/SUSFS/BBG/NOMOUNT lines from /proc/config.gz
 
 Sanitize embedded IKCONFIG output so root/hiding/security helper symbols
 (KSU, SUSFS, BBG, NOMOUNT) are not exposed via /proc/config.gz.
+Use an escaped Make variable for '#' so GNU Make does not treat '#' inside
+filechk_config_data as a Makefile comment.
 ---
- kernel/Makefile | 3 ++-
- 1 file changed, 2 insertions(+), 1 deletion(-)
+ kernel/Makefile | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
 
 diff --git a/kernel/Makefile b/kernel/Makefile
 --- a/kernel/Makefile
 +++ b/kernel/Makefile
-@@ -152,9 +152,10 @@ $(obj)/config_data.gz: $(obj)/config_data FORCE
+@@ -152,9 +152,11 @@ $(obj)/config_data.gz: $(obj)/config_data FORCE
  	$(call if_changed,gzip)
  
  filechk_cat = cat $<
-+filechk_config_data = grep -Ev '^(# )?CONFIG_(KSU|SUSFS|BBG|NOMOUNT)([=_ ]|$$)|^# (end of )?(KernelSU|SUSFS|Baseband Security Guard|NoMount)' $<
++config_data_pound := \#
++filechk_config_data = grep -Ev '^($(config_data_pound) )?CONFIG_(KSU|SUSFS|BBG|NOMOUNT)([=_ ]|$$)|^$(config_data_pound) (end of )?(KernelSU|SUSFS|Baseband Security Guard|NoMount)' $<
  
  $(obj)/config_data: $(KCONFIG_CONFIG) FORCE
 -	$(call filechk,cat)
