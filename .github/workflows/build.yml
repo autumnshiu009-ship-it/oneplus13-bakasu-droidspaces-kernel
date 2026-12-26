@@ -58,7 +58,7 @@ jobs:
     timeout-minutes: 240
     steps:
       - name: 检出本仓库
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: 腾出磁盘空间
         run: |
@@ -195,7 +195,7 @@ jobs:
           echo "目标内核版本串: $RELEASE"
 
       - name: 恢复编译缓存（ccache + ThinLTO）
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: |
             ~/.ccache
@@ -279,15 +279,29 @@ jobs:
             make "${MAKE_ARGS[@]}" olddefconfig
           fi
 
-          # 配置断言硬门禁：确认每个配置片段中的每一项都已真正生效
+          # 配置断言硬门禁：确认启用项已写入 out/.config，禁用项确实未启用
+          FAILED_CFGS=0
           for frag in "${FRAGS[@]}"; do
             while IFS= read -r line; do
-              grep -qxF "$line" out/.config || {
-                echo "::error::配置未生效（被 olddefconfig 丢弃或覆盖）: $line（来自 $(basename "$frag")）"
-                exit 1
-              }
+              case "$line" in
+                "# CONFIG_"*" is not set")
+                  sym="${line#\# }"
+                  sym="${sym% is not set}"
+                  if grep -qE "^${sym}=" out/.config; then
+                    echo "::error::禁用项意外启用: ${sym}（来自 $(basename "$frag")）"
+                    FAILED_CFGS=1
+                  fi
+                  ;;
+                CONFIG_*=*)
+                  if ! grep -qxF "$line" out/.config; then
+                    echo "::error::配置未生效（被 olddefconfig 丢弃或覆盖）: $line（来自 $(basename "$frag")）"
+                    FAILED_CFGS=1
+                  fi
+                  ;;
+              esac
             done < <(grep -E '^(CONFIG_[A-Z0-9_]+=|# CONFIG_[A-Z0-9_]+ is not set)' "$frag")
           done
+          [ "$FAILED_CFGS" -eq 0 ] || exit 1
           echo "全部配置断言通过！"
 
           make "${MAKE_ARGS[@]}" -j"$(nproc)" Image
@@ -296,7 +310,7 @@ jobs:
 
       - name: 保存编译缓存
         if: always() && steps.build.outcome == 'success'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: |
             ~/.ccache
@@ -460,7 +474,7 @@ jobs:
           echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
 
       - name: 上传内核刷机包与 ReKernel 模块产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ env.ZIP_NAME }}
           path: dist/*
